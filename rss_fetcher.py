@@ -56,10 +56,15 @@ _CACHE: dict[str, tuple[float, str, list[Article]]] = {}
 CACHE_TTL = 600.0
 
 
-async def fetch_feed(url: str, timeout: float = 6.0) -> tuple[str, list[Article]]:
-    """Retorna (título do portal, artigos). Levanta ValueError se não for RSS válido."""
+async def fetch_feed(
+    url: str, timeout: float = 6.0, force: bool = False
+) -> tuple[str, list[Article]]:
+    """Retorna (título do portal, artigos). Levanta ValueError se não for RSS válido.
+
+    force=True ignora o cache (usado no "atualizar status" das fontes).
+    """
     cached = _CACHE.get(url)
-    if cached and time.monotonic() - cached[0] < CACHE_TTL:
+    if not force and cached and time.monotonic() - cached[0] < CACHE_TTL:
         return cached[1], cached[2]
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(timeout, connect=3.0),
@@ -122,4 +127,26 @@ async def fetch_many(
     # Mais recentes primeiro; sem data vai para o fim, mantendo a ordem do feed.
     epoch = datetime.min.replace(tzinfo=timezone.utc)
     articles.sort(key=lambda a: a.published or epoch, reverse=True)
-    return articles, warnings
+    return dedupe_articles(articles), warnings
+
+
+def _normalize_link(link: str) -> str:
+    link = link.strip().lower()
+    link = re.sub(r"[?&](utm_[^=&]+|fbclid|gclid)=[^&]*", "", link)
+    return link.rstrip("/").rstrip("?&")
+
+
+def dedupe_articles(articles: list[Article]) -> list[Article]:
+    """Remove duplicadas por link (sem parâmetros de rastreio) ou título igual."""
+    seen_links: set[str] = set()
+    seen_titles: set[str] = set()
+    unique: list[Article] = []
+    for article in articles:
+        link_key = _normalize_link(article.link)
+        title_key = _SPACE_RE.sub(" ", article.title.lower()).strip()
+        if link_key in seen_links or title_key in seen_titles:
+            continue
+        seen_links.add(link_key)
+        seen_titles.add(title_key)
+        unique.append(article)
+    return unique

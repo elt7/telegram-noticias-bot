@@ -1,26 +1,45 @@
 # Bot de Notícias do Telegram
 
-Agregador e resumidor de notícias via feeds RSS para o Telegram
-(**@noticiasoficialbot**). Compilado sob demanda e agendamento diário.
+Central de notícias via feeds RSS para o Telegram (**@noticiasoficialbot**),
+com menu Inline Keyboard, notícias paginadas e painéis de fontes, filtros e
+agendamentos. Visual minimalista, resumos curtos e sem inventar fatos:
+o texto vem das próprias fontes.
 
-## Comandos
+## Menu
+
+`/start` ou `/menu` abre a **Central de Notícias**:
+
+- **Últimas notícias** — manchetes recentes, 3 por página, com Atualizar
+- **Resumo de notícias** — só o que ainda não foi enviado (não repete)
+- **Gerenciar fontes RSS** — adicionar, listar com status, remover com confirmação
+- **Filtros e palavras-chave** — adicionar/remover, ativar/desativar, limpar
+- **Agendamentos** — ativar/desativar e trocar o horário do resumo diário
+- **Configurações** e **Ajuda**
+
+Cada notícia: título em negrito, resumo curto, fonte e data/hora discretos
+e link **Ler matéria** para o original. Duplicadas (mesmo link ou título)
+são removidas, e toques repetidos durante uma busca são ignorados.
+
+## Comandos (preservados)
 
 | Comando | O que faz |
 |---|---|
-| `/start` | Boas-vindas, cadastra as fontes padrão e mostra os botões |
-| `/resumo` | Busca notícias novas nas suas fontes e manda o compilado |
+| `/start` · `/menu` | Central de notícias (cadastra as fontes padrão no 1º uso) |
+| `/resumo` | Notícias novas agora, paginadas |
 | `/add <url_rss>` | Valida e cadastra uma fonte RSS |
-| `/list` | Lista as fontes com botão inline de remover |
+| `/list` | Painel de fontes |
 | `/remove <id>` | Remove uma fonte pelo id |
 | `/agendar <HH:MM>` | Resumo diário automático nesse horário |
-| `/agendar off` | Desliga o agendamento |
+| `/agendar off` | Pausa o agendamento (horário fica salvo) |
 | `/filtro <palavra>` | Prioriza notícias com essa palavra (`listar`/`limpar` também) |
+| `/cancelar` | Cancela o que o painel estiver pedindo |
 | `/ajuda` | Lista de comandos |
 
-Notícias já enviadas não repetem (histórico por chat no SQLite). Mensagens
-respeitam o limite de 4096 caracteres do Telegram, dividindo o compilado
-quando necessário. Feed fora do ar ou XML quebrado vira aviso no fim do
-resumo, sem travar o bot.
+Notícias já enviadas não repetem (histórico por chat no SQLite). Feed fora
+do ar ou XML quebrado vira aviso discreto, sem travar o bot. Migrações do
+banco são aditivas: fontes, histórico e agendamentos antigos são preservados.
+
+Testes locais (sem polling): `.venv/bin/python -m unittest discover -s tests -v`
 
 ## Fontes padrão
 
@@ -83,8 +102,10 @@ Teste local do health-check sem abrir polling:
 
 ## Estrutura
 
-- `main.py` — handlers, JobQueue, botões inline, token do cofre
+- `main.py` — handlers, painéis, paginação, JobQueue, token do cofre
+- `ui.py` — textos e Inline Keyboards (visual minimalista)
 - `database.py` — SQLite assíncrono (`feeds`, `sent_articles`, `settings`)
-- `rss_fetcher.py` — coleta RSS com httpx + feedparser
-- `summarizer.py` — IA opcional (OpenAI/Gemini) + fallback extrativo
+- `rss_fetcher.py` — coleta RSS com httpx + feedparser, cache e anti-duplicadas
+- `summarizer.py` — resumo curto: IA opcional (OpenAI/Gemini) + fallback extrativo
+- `tests/` — testes locais da interface e dos fluxos
 - `bot.db` — banco local (gerado na primeira execução)

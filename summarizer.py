@@ -1,9 +1,12 @@
-"""Resumo executivo por IA (OpenAI ou Gemini via env) com fallback extrativo sem custo.
+"""Resumo curto por IA (OpenAI ou Gemini via env) com fallback extrativo sem custo.
 
 Sem AI_API_KEY (padrão), o resumo é extrativo: usa as frases da própria
 descrição do feed, sem inventar nada e sem gastar crédito. Para ligar a IA:
 AI_PROVIDER=openai|gemini e AI_API_KEY=... no .env (AI_MODEL é opcional).
 As chamadas usam httpx direto nos endpoints oficiais, sem SDK pesado.
+
+Visual minimalista: título em negrito, até 2 linhas de resumo e rodapé
+discreto com fonte, data/hora e link para a matéria original.
 """
 from __future__ import annotations
 
@@ -11,6 +14,8 @@ import html
 import logging
 import os
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -21,45 +26,33 @@ log = logging.getLogger(__name__)
 AI_PROVIDER = os.getenv("AI_PROVIDER", "none").strip().lower()
 AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
 AI_MODEL = os.getenv("AI_MODEL", "").strip()
+TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "America/Porto_Velho"))
 
-_CATEGORIES: list[tuple[str, tuple[str, ...]]] = [
-    ("⚽", ("futebol", "gol", "campeonato", "seleção", "libertadores", "brasileirão")),
-    ("💰", ("economia", "mercado", "bolsa", "dólar", "inflação", "juros", "pix")),
-    ("🏛️", ("governo", "presidente", "congresso", "senado", "ministro", "eleição", "stf")),
-    ("🌍", ("guerra", "ucrânia", "rússia", "eua", "china", "israel", "gaza")),
-    ("💻", ("tecnologia", "inteligência artificial", "celular", "android", "iphone", "app")),
-    ("🏥", ("saúde", "vacina", "hospital", "doença", "sus")),
-    ("🌧️", ("chuva", "clima", "enchente", "temperatura", "calor")),
-    ("🚨", ("polícia", "preso", "crime", "operação", "morte", "acidente")),
-]
+MAX_BULLETS = 2
+MAX_BULLET_CHARS = 200
 
 
-def emoji_for(article: Article) -> str:
-    text = f"{article.title} {article.description}".lower()
-    for emoji, words in _CATEGORIES:
-        if any(w in text for w in words):
-            return emoji
-    return "📰"
-
-
-def _extractive_bullets(article: Article, max_bullets: int = 3) -> list[str]:
+def _extractive_bullets(article: Article, max_bullets: int = MAX_BULLETS) -> list[str]:
     text = article.description.strip()
     if not text or text.lower() == article.title.lower():
-        return [f"Publicado por {article.source}. Abra o link para os detalhes."]
+        return []
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) > 25]
     bullets: list[str] = []
     for sentence in sentences:
         if sentence.lower() in article.title.lower():
             continue
-        bullets.append(sentence[:240].rstrip() + ("…" if len(sentence) > 240 else ""))
+        bullets.append(
+            sentence[:MAX_BULLET_CHARS].rstrip()
+            + ("…" if len(sentence) > MAX_BULLET_CHARS else "")
+        )
         if len(bullets) >= max_bullets:
             break
-    return bullets or [text[:240]]
+    return bullets or [text[:MAX_BULLET_CHARS]]
 
 
 _PROMPT = (
     "Resuma a notícia abaixo em português, sem inventar fatos que não estejam no texto. "
-    "Responda só com 2 a 3 bullet points curtos e objetivos, um por linha, começando com '• '. "
+    "Responda só com 1 a 2 frases curtas e objetivas, uma por linha, começando com '• '. "
     "Nada de título, nada de link.\n\nTítulo: {title}\nTexto: {description}"
 )
 
@@ -99,13 +92,25 @@ async def _ai_bullets(article: Article) -> list[str] | None:
         for line in text.splitlines()
         if line.strip().lstrip("•-* ").strip()
     ]
-    return bullets[:3] or None
+    return bullets[:MAX_BULLETS] or None
 
 
-async def summarize(article: Article) -> str:
-    """Bloco HTML pronto para o Telegram (parse_mode=HTML)."""
+def _when(article: Article, tz: ZoneInfo) -> str:
+    if not article.published:
+        return ""
+    local: datetime = article.published.astimezone(tz)
+    return local.strftime("%d/%m às %H:%M")
+
+
+async def summarize(article: Article, tz: ZoneInfo | None = None) -> str:
+    """Bloco HTML de uma notícia (parse_mode=HTML), visual minimalista."""
+    tz = tz or TIMEZONE
     bullets = await _ai_bullets(article) or _extractive_bullets(article)
-    lines = [f"{emoji_for(article)} <b>{html.escape(article.title)}</b>"]
-    lines += [f"• {html.escape(b)}" for b in bullets]
-    lines.append(f'🔗 <a href="{html.escape(article.link, quote=True)}">{html.escape(article.source)}</a>')
+    lines = [f"<b>{html.escape(article.title)}</b>"]
+    lines += [html.escape(b) for b in bullets]
+    when = _when(article, tz)
+    meta = html.escape(article.source) + (f" · {when}" if when else "")
+    lines.append(
+        f'<i>{meta}</i> — <a href="{html.escape(article.link, quote=True)}">Ler matéria</a>'
+    )
     return "\n".join(lines)

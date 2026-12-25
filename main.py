@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """Bot de notícias do Telegram (@noticiasoficialbot).
 
-Agregador RSS com resumo executivo, compilado sob demanda (/resumo) e
-agendamento diário (/agendar HH:MM) via JobQueue.
+Central de notícias com menu Inline Keyboard, notícias paginadas, painéis de
+fontes RSS, filtros e agendamentos — e os comandos clássicos preservados
+(/resumo, /add, /list, /remove, /agendar, /filtro, /ajuda).
 
-Token: usa TELEGRAM_BOT_TOKEN do ambiente/.env quando existir. Nesta VM o
-token vive no cofre do Muse (custom.telegram-bot) e nunca é escrito em
-arquivo: o bot pede um surrogate ao cofre a cada requisição e o Sentinel
-troca pelo token real só na saída para api.telegram.org.
+Token: usa TELEGRAM_TOKEN/TELEGRAM_BOT_TOKEN do ambiente quando existir.
+Nesta VM o token vive no cofre do Muse (custom.telegram-bot) e nunca é
+escrito em arquivo: o bot pede um surrogate ao cofre a cada requisição e o
+Sentinel troca pelo token real só na saída para api.telegram.org.
 """
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import re
 import sys
+import time as time_module
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
@@ -25,18 +28,22 @@ for _k in ("NO_PROXY", "no_proxy"):
         os.environ[_k] = ",".join(p for p in os.environ[_k].split(",") if ":" not in p)
 
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram import BotCommand, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 from telegram.request import HTTPXRequest
 
 import database as db
-from rss_fetcher import fetch_feed, fetch_many
+import ui
+from rss_fetcher import Article, dedupe_articles, fetch_feed, fetch_many
 from summarizer import summarize
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -60,18 +67,7 @@ DEFAULT_FEEDS = [
     ("https://www.metropoles.com/feed", "Metrópoles"),
 ]
 
-HELP_TEXT = (
-    "📰 <b>Bot de Notícias</b>\n\n"
-    "/resumo — compilado de notícias novas agora\n"
-    "/add &lt;url_rss&gt; — adicionar uma fonte RSS\n"
-    "/list — suas fontes (com botão de remover)\n"
-    "/remove &lt;id&gt; — remover uma fonte\n"
-    "/agendar &lt;HH:MM&gt; — resumo diário automático (ex.: /agendar 08:00)\n"
-    "/agendar off — desligar o agendamento\n"
-    "/filtro &lt;palavra&gt; — priorizar notícias com essa palavra\n"
-    "/filtro listar | /filtro limpar\n"
-    "/ajuda — esta mensagem"
-)
+HELP_TEXT = ui.HELP_TEXT
 
 
 # ---------------------------------------------------------------- token/cofre
@@ -143,42 +139,134 @@ def is_admin(chat_id: int) -> bool:
     return not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID
 
 
-async def build_resumo(chat_id: int) -> tuple[list[str], list[str]]:
-    """Retorna (mensagens prontas, urls incluídas). Não envia nem marca nada."""
+# Proteção contra toque/comando duplicado enquanto uma busca está rodando.
+_busy: dict[int, float] = {}
+BUSY_TIMEOUT = 90.0
+
+
+def _acquire(chat_id: int) -> bool:
+    now = time_module.monotonic()
+    started = _busy.get(chat_id)
+    if started is not None and now - started < BUSY_TIMEOUT:
+        return False
+    _busy[chat_id] = now
+    return True
+
+
+def _release(chat_id: int) -> None:
+    _busy.pop(chat_id, None)
+
+
+async def show(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    text: str,
+    keyboard: InlineKeyboardMarkup | None = None,
+    query=None,
+) -> None:
+    """Edita a mensagem do botão quando possível; senão envia uma nova."""
+    if query is not None and query.message is not None:
+        try:
+            await query.edit_message_text(
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=keyboard,
+            )
+            return
+        except BadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=keyboard,
+    )
+
+
+async def show_home(context, chat_id: int, query=None) -> None:
     await ensure_chat(chat_id)
     feeds = await db.list_feeds(chat_id)
-    if not feeds:
-        return ["Nenhuma fonte cadastrada. Use /add &lt;url_rss&gt; para começar."], []
-
-    articles, warnings = await fetch_many(feeds)
-    if not articles:
-        return ["Não consegui ler nenhuma fonte agora. Tente de novo em alguns minutos."], []
-
     settings = await db.get_settings(chat_id)
-    filters = [f.lower() for f in settings["filters"]]
-    if filters:
+    await show(
+        context,
+        chat_id,
+        ui.home_text(
+            len(feeds),
+            settings["schedule_time"],
+            settings["schedule_enabled"],
+            len(settings["filters"]) if settings["filters_enabled"] else 0,
+        ),
+        ui.home_keyboard(),
+        query,
+    )
+
+
+# ------------------------------------------------------------------ notícias
+async def _collect(chat_id: int) -> tuple[list[Article], list[str], dict]:
+    """Artigos das fontes do chat, sem duplicadas, filtros aplicados se ativos."""
+    await ensure_chat(chat_id)
+    feeds = await db.list_feeds(chat_id)
+    settings = await db.get_settings(chat_id)
+    if not feeds:
+        return [], [], settings
+    articles, warnings = await fetch_many(feeds)
+    articles = dedupe_articles(articles)
+    if settings["filters_enabled"] and settings["filters"]:
+        terms = [f.lower() for f in settings["filters"]]
         matched = [
             a for a in articles
-            if any(f in f"{a.title} {a.description}".lower() for f in filters)
+            if any(t in f"{a.title} {a.description}".lower() for t in terms)
         ]
         if matched:
             articles = matched
+    return articles, warnings, settings
 
-    sent = await db.already_sent(chat_id, [a.link for a in articles])
-    fresh_all = [a for a in articles if a.link not in sent]
-    fresh = fresh_all[:MAX_ARTICLES]
-    if not fresh:
-        return ["✅ Nenhuma notícia nova desde o último resumo. Volte mais tarde!"], []
 
-    blocks = await asyncio.gather(*(summarize(a) for a in fresh))
+async def build_news(
+    chat_id: int, only_fresh: bool
+) -> tuple[str, list[str], str, list[str]]:
+    """Retorna (cabeçalho, blocos formatados, rodapé, urls para marcar enviadas).
+
+    only_fresh=True é o Resumo (só o que ainda não foi enviado);
+    False é Últimas notícias (não marca nada como enviado).
+    """
+    articles, warnings, _ = await _collect(chat_id)
     now = datetime.now(TIMEZONE).strftime("%d/%m às %H:%M")
-    header = f"🗞️ <b>Resumo de notícias</b> — {now}"
+    titulo = "Resumo de notícias" if only_fresh else "Últimas notícias"
+    header = f"<b>{titulo}</b> · atualizado em {now}"
+
+    if not articles:
+        return header, [], "Não consegui ler nenhuma fonte agora. Tente de novo em alguns minutos.", []
+
+    urls_to_mark: list[str] = []
+    if only_fresh:
+        sent = await db.already_sent(chat_id, [a.link for a in articles])
+        fresh_all = [a for a in articles if a.link not in sent]
+        selected = fresh_all[:MAX_ARTICLES]
+        # Marca todos os candidatos vistos: o próximo resumo traz só o que
+        # foi publicado depois deste, sem repetir o restante da lista.
+        urls_to_mark = [a.link for a in fresh_all]
+        if not selected:
+            return header, [], "Nenhuma notícia nova desde o último resumo.", []
+    else:
+        selected = articles[:MAX_ARTICLES]
+
+    blocks = list(await asyncio.gather(*(summarize(a, TIMEZONE) for a in selected)))
     footer = ""
     if warnings:
-        footer = "⚠️ Não consegui ler: " + ", ".join(warnings[:4])
-    # Marca todos os candidatos vistos: o próximo resumo traz só o que
-    # foi publicado depois deste, sem repetir o restante da lista.
-    return chunk_messages(header, list(blocks), footer), [a.link for a in fresh_all]
+        footer = f"<i>Sem resposta agora: {html.escape(', '.join(warnings[:4]))}</i>"
+    return header, blocks, footer, urls_to_mark
+
+
+async def build_resumo(chat_id: int) -> tuple[list[str], list[str]]:
+    """Compatibilidade: mensagens prontas do resumo (usado no agendado)."""
+    header, blocks, footer, urls = await build_news(chat_id, only_fresh=True)
+    if not blocks:
+        return [footer or "Nenhuma notícia nova desde o último resumo."], []
+    return chunk_messages(header, blocks, footer), urls
 
 
 async def send_resumo(bot, chat_id: int) -> int:
@@ -195,34 +283,156 @@ async def send_resumo(bot, chat_id: int) -> int:
     return len(urls)
 
 
-def main_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("🗞️ Resumo agora", callback_data="resumo")],
-            [
-                InlineKeyboardButton("📡 Minhas fontes", callback_data="list"),
-                InlineKeyboardButton("❓ Ajuda", callback_data="ajuda"),
-            ],
-        ]
-    )
+async def show_news(
+    context, chat_id: int, kind: str, query=None, page: int = 0, refresh: bool = False
+) -> None:
+    """kind: 'latest' ou 'resumo'. Paginação guarda os blocos em user_data."""
+    if refresh or page == 0 and context.user_data.get("news_kind") != kind:
+        if not _acquire(chat_id):
+            if query is not None:
+                await query.answer("Já estou buscando as notícias…")
+            return
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            await show(context, chat_id, "Buscando as notícias…", None, query)
+            header, blocks, footer, urls = await build_news(
+                chat_id, only_fresh=(kind == "resumo")
+            )
+        finally:
+            _release(chat_id)
+        context.user_data["news_kind"] = kind
+        context.user_data["news_header"] = header
+        context.user_data["news_blocks"] = blocks
+        context.user_data["news_footer"] = footer
+        if urls:
+            await db.mark_sent(chat_id, urls)
+        page = 0
+
+    blocks: list[str] = context.user_data.get("news_blocks", [])
+    header = context.user_data.get("news_header", "<b>Notícias</b>")
+    footer = context.user_data.get("news_footer", "")
+    if not blocks:
+        await show(
+            context,
+            chat_id,
+            f"{header}\n\n{footer or 'Nada por aqui agora.'}",
+            ui.news_keyboard(0, 1),
+            query,
+        )
+        return
+    total = ui.page_count(len(blocks))
+    page = max(0, min(page, total - 1))
+    text = ui.news_page_text(header, ui.page_slice(blocks, page), footer if page == total - 1 else "")
+    await show(context, chat_id, text, ui.news_keyboard(page, total), query)
 
 
-# ---------------------------------------------------------------- handlers
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.effective_chat.id
+# -------------------------------------------------------------------- painéis
+async def show_fontes(context, chat_id: int, query=None) -> None:
     await ensure_chat(chat_id)
-    await update.message.reply_text(
-        "Olá! Sou o <b>Bot de Notícias</b> 📰\n"
-        "Junto as manchetes das suas fontes RSS e mando um resumo direto ao ponto.\n\n"
-        + HELP_TEXT,
-        parse_mode=ParseMode.HTML,
-        reply_markup=main_keyboard(),
+    feeds = await db.list_feeds(chat_id)
+    await show(context, chat_id, ui.fontes_text(feeds), ui.fontes_keyboard(feeds), query)
+
+
+async def show_filtros(context, chat_id: int, query=None) -> None:
+    settings = await db.get_settings(chat_id)
+    await show(
+        context,
+        chat_id,
+        ui.filtros_text(settings["filters"], settings["filters_enabled"]),
+        ui.filtros_keyboard(settings["filters"], settings["filters_enabled"]),
+        query,
     )
+
+
+async def show_agenda(context, chat_id: int, query=None) -> None:
+    settings = await db.get_settings(chat_id)
+    await show(
+        context,
+        chat_id,
+        ui.agenda_text(settings["schedule_time"], settings["schedule_enabled"], str(TIMEZONE)),
+        ui.agenda_keyboard(settings["schedule_time"], settings["schedule_enabled"]),
+        query,
+    )
+
+
+async def show_config(context, chat_id: int, query=None) -> None:
+    await ensure_chat(chat_id)
+    feeds = await db.list_feeds(chat_id)
+    settings = await db.get_settings(chat_id)
+    await show(
+        context,
+        chat_id,
+        ui.config_text(
+            len(feeds),
+            settings["schedule_time"],
+            settings["schedule_enabled"],
+            len(settings["filters"]),
+            settings["filters_enabled"],
+            str(TIMEZONE),
+            MAX_ARTICLES,
+        ),
+        ui.config_keyboard(),
+        query,
+    )
+
+
+def _set_pending(context, action: str) -> None:
+    context.user_data["pending"] = action
+
+
+async def _ask_pending(context, chat_id: int, action: str, prompt: str, query=None) -> None:
+    _set_pending(context, action)
+    await show(context, chat_id, prompt, ui.pending_keyboard(), query)
+
+
+# ------------------------------------------------------------------- comandos
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await show_home(context, update.effective_chat.id)
+
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await show_home(context, update.effective_chat.id)
 
 
 async def cmd_ajuda(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        HELP_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_keyboard()
+    await show(context, update.effective_chat.id, HELP_TEXT, ui.ajuda_keyboard())
+
+
+async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
+    await show_home(context, update.effective_chat.id)
+
+
+async def _add_feed_from_url(context, chat_id: int, url: str, query=None) -> None:
+    if not url.startswith(("http://", "https://")):
+        await show(
+            context, chat_id,
+            "Isso não parece um link. Envie o endereço completo do feed RSS.",
+            ui.fontes_keyboard(await db.list_feeds(chat_id)), query,
+        )
+        return
+    await show(context, chat_id, "Validando a fonte…", None, query)
+    try:
+        title, articles = await fetch_feed(url)
+    except Exception:
+        await show(
+            context, chat_id,
+            "Não consegui validar esse link como RSS (fora do ar, bloqueado ou inválido).",
+            ui.fontes_keyboard(await db.list_feeds(chat_id)), query,
+        )
+        return
+    feed_id = await db.add_feed(chat_id, url, title)
+    if feed_id is not None:
+        await db.update_feed_status(chat_id, feed_id, "ok", len(articles))
+    feeds = await db.list_feeds(chat_id)
+    aviso = (
+        f"Essa fonte já estava cadastrada: <b>{html.escape(title)}</b>"
+        if feed_id is None
+        else f"Fonte adicionada: <b>{html.escape(title)}</b> ({len(articles)} itens)"
+    )
+    await show(
+        context, chat_id, f"{aviso}\n\n{ui.fontes_text(feeds)}",
+        ui.fontes_keyboard(feeds), query,
     )
 
 
@@ -232,54 +442,29 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Só o administrador pode alterar as fontes.")
         return
     if not context.args:
-        await update.message.reply_text("Uso: /add <url_rss>\nEx.: /add https://feeds.bbci.co.uk/portuguese/rss.xml")
-        return
-    url = context.args[0].strip()
-    if not url.startswith(("http://", "https://")):
-        await update.message.reply_text("Isso não parece uma URL. Manda o link completo do feed RSS.")
-        return
-    await update.message.reply_text("Validando o feed…")
-    try:
-        title, articles = await fetch_feed(url)
-    except Exception:
-        await update.message.reply_text(
-            "❌ Não consegui validar esse link como RSS (fora do ar, bloqueado ou XML inválido)."
+        await _ask_pending(
+            context, chat_id, "add_feed",
+            "Envie o link do feed RSS que você quer adicionar.",
         )
         return
-    feed_id = await db.add_feed(chat_id, url, title)
-    if feed_id is None:
-        await update.message.reply_text(f"Essa fonte já estava cadastrada: <b>{title}</b>", parse_mode=ParseMode.HTML)
-    else:
-        await update.message.reply_text(
-            f"✅ Fonte adicionada: <b>{title}</b> (id {feed_id}, {len(articles)} itens no feed)",
-            parse_mode=ParseMode.HTML,
-        )
+    await _add_feed_from_url(context, chat_id, context.args[0].strip())
 
 
 async def send_list(bot, chat_id: int) -> None:
+    """Compatibilidade com o /list antigo."""
     await ensure_chat(chat_id)
     feeds = await db.list_feeds(chat_id)
-    if not feeds:
-        await bot.send_message(chat_id=chat_id, text="Nenhuma fonte cadastrada. Use /add <url_rss>.")
-        return
-    lines = ["📡 <b>Suas fontes</b>"]
-    keyboard = []
-    for feed in feeds:
-        lines.append(f"<b>{feed['id']}.</b> {feed['title']}\n{feed['url']}")
-        keyboard.append(
-            [InlineKeyboardButton(f"🗑️ Remover {feed['title'][:30]}", callback_data=f"rm:{feed['id']}")]
-        )
     await bot.send_message(
         chat_id=chat_id,
-        text="\n\n".join(lines),
+        text=ui.fontes_text(feeds),
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=ui.fontes_keyboard(feeds),
     )
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await send_list(context.bot, update.effective_chat.id)
+    await show_fontes(context, update.effective_chat.id)
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -288,17 +473,16 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text("Só o administrador pode alterar as fontes.")
         return
     if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Uso: /remove <id> (veja os ids em /list)")
+        await update.message.reply_text("Uso: /remove <id> (veja as fontes em /list)")
         return
     removed = await db.remove_feed(chat_id, int(context.args[0]))
-    await update.message.reply_text("🗑️ Fonte removida." if removed else "Não achei fonte com esse id.")
+    await update.message.reply_text("Fonte removida." if removed else "Não achei fonte com esse id.")
 
 
 async def cmd_resumo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    await update.message.reply_text("Buscando as notícias… 🔎")
     try:
-        await send_resumo(context.bot, chat_id)
+        await show_news(context, chat_id, "resumo", refresh=True)
     except Exception:
         log.exception("falha no /resumo")
         await update.message.reply_text("Deu erro ao montar o resumo. Tente de novo em instantes.")
@@ -320,6 +504,11 @@ def schedule_job(app: Application, chat_id: int, at: time) -> None:
     )
 
 
+def unschedule_job(app: Application, chat_id: int) -> None:
+    for job in app.job_queue.get_jobs_by_name(f"resumo-{chat_id}"):
+        job.schedule_removal()
+
+
 async def scheduled_resumo(context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = context.job.data
     try:
@@ -328,34 +517,38 @@ async def scheduled_resumo(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.exception("falha no resumo agendado chat=%s", chat_id)
 
 
+async def _set_schedule(context, chat_id: int, at: time) -> None:
+    settings = await db.get_settings(chat_id)
+    schedule_job(context.application, chat_id, at)
+    await db.save_settings(
+        chat_id, at.strftime("%H:%M"), settings["filters"], schedule_enabled=True
+    )
+
+
 async def cmd_agendar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     if not is_admin(chat_id):
         await update.message.reply_text("Só o administrador pode agendar.")
         return
     if not context.args:
-        settings = await db.get_settings(chat_id)
-        atual = settings["schedule_time"] or "nenhum"
-        await update.message.reply_text(
-            f"Agendamento atual: <b>{atual}</b> ({TIMEZONE})\nUso: /agendar 08:00 ou /agendar off",
-            parse_mode=ParseMode.HTML,
-        )
+        await show_agenda(context, chat_id)
         return
     settings = await db.get_settings(chat_id)
     if context.args[0].lower() in {"off", "desligar", "cancelar"}:
-        for job in context.application.job_queue.get_jobs_by_name(f"resumo-{chat_id}"):
-            job.schedule_removal()
-        await db.save_settings(chat_id, None, settings["filters"])
-        await update.message.reply_text("⏰ Agendamento desligado.")
+        unschedule_job(context.application, chat_id)
+        # Preserva o horário salvo; só pausa (dá para reativar no painel).
+        await db.save_settings(
+            chat_id, settings["schedule_time"], settings["filters"], schedule_enabled=False
+        )
+        await update.message.reply_text("Resumo automático desativado.")
         return
     at = parse_hhmm(context.args[0])
     if at is None:
         await update.message.reply_text("Horário inválido. Use HH:MM, ex.: /agendar 08:00")
         return
-    schedule_job(context.application, chat_id, at)
-    await db.save_settings(chat_id, at.strftime("%H:%M"), settings["filters"])
+    await _set_schedule(context, chat_id, at)
     await update.message.reply_text(
-        f"⏰ Resumo diário agendado para <b>{at.strftime('%H:%M')}</b> ({TIMEZONE}).",
+        f"Resumo diário agendado para <b>{at.strftime('%H:%M')}</b> ({TIMEZONE}).",
         parse_mode=ParseMode.HTML,
     )
 
@@ -363,53 +556,227 @@ async def cmd_agendar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cmd_filtro(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     settings = await db.get_settings(chat_id)
-    filters: list[str] = settings["filters"]
+    filters_list: list[str] = settings["filters"]
     if not context.args:
-        await update.message.reply_text(
-            "Uso: /filtro <palavra> para adicionar, /filtro listar, /filtro limpar"
-        )
+        await show_filtros(context, chat_id)
         return
     arg = " ".join(context.args).strip()
     if arg.lower() == "listar":
-        text = ", ".join(filters) if filters else "nenhum filtro ativo"
-        await update.message.reply_text(f"🔎 Filtros: {text}")
+        await show_filtros(context, chat_id)
         return
     if arg.lower() == "limpar":
         await db.save_settings(chat_id, settings["schedule_time"], [])
-        await update.message.reply_text("🔎 Filtros limpos. O resumo volta a trazer tudo.")
+        await update.message.reply_text("Filtros limpos. O resumo volta a trazer tudo.")
         return
-    if arg.lower() not in [f.lower() for f in filters]:
-        filters.append(arg)
-        await db.save_settings(chat_id, settings["schedule_time"], filters)
+    if arg.lower() not in [f.lower() for f in filters_list]:
+        filters_list.append(arg)
+        await db.save_settings(
+            chat_id, settings["schedule_time"], filters_list, filters_enabled=True
+        )
     await update.message.reply_text(
-        f"🔎 Filtro ativo: <b>{arg}</b>. O /resumo prioriza notícias com esse termo.",
+        f"Filtro ativo: <b>{html.escape(arg)}</b>. O resumo prioriza notícias com esse termo.",
         parse_mode=ParseMode.HTML,
     )
 
 
+# ------------------------------------------------------- texto livre (painéis)
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Recebe o que o painel pediu (link RSS, palavra-chave ou horário)."""
+    pending = context.user_data.pop("pending", None)
+    if not pending or not update.message or not update.message.text:
+        return
+    chat_id = update.effective_chat.id
+    text = update.message.text.strip()
+
+    if pending == "add_feed":
+        if not is_admin(chat_id):
+            await update.message.reply_text("Só o administrador pode alterar as fontes.")
+            return
+        await _add_feed_from_url(context, chat_id, text)
+    elif pending == "add_filter":
+        settings = await db.get_settings(chat_id)
+        filters_list = settings["filters"]
+        if text.lower() not in [f.lower() for f in filters_list]:
+            filters_list.append(text)
+            await db.save_settings(
+                chat_id, settings["schedule_time"], filters_list, filters_enabled=True
+            )
+        await show_filtros(context, chat_id)
+    elif pending == "set_schedule":
+        if not is_admin(chat_id):
+            await update.message.reply_text("Só o administrador pode agendar.")
+            return
+        at = parse_hhmm(text)
+        if at is None:
+            _set_pending(context, "set_schedule")
+            await show(
+                context, chat_id,
+                "Horário inválido. Envie no formato HH:MM, ex.: 08:00",
+                ui.pending_keyboard(),
+            )
+            return
+        await _set_schedule(context, chat_id, at)
+        await show_agenda(context, chat_id)
+
+
+# ------------------------------------------------------------------ callbacks
+async def _refresh_feed_status(context, chat_id: int, query) -> None:
+    if not _acquire(chat_id):
+        await query.answer("Já estou verificando as fontes…")
+        return
+    try:
+        await show(context, chat_id, "Verificando as fontes…", None, query)
+        feeds = await db.list_feeds(chat_id)
+
+        async def check(feed: dict) -> None:
+            try:
+                _, articles = await fetch_feed(feed["url"], force=True)
+                await db.update_feed_status(chat_id, feed["id"], "ok", len(articles))
+            except Exception:
+                await db.update_feed_status(chat_id, feed["id"], "erro", None)
+
+        await asyncio.gather(*(check(f) for f in feeds))
+    finally:
+        _release(chat_id)
+    await show_fontes(context, chat_id, query)
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    data = query.data or ""
     chat_id = query.message.chat_id
-    if query.data == "resumo":
-        await send_resumo(context.bot, chat_id)
-    elif query.data == "list":
-        await send_list(context.bot, chat_id)
-    elif query.data == "ajuda":
-        await context.bot.send_message(
-            chat_id=chat_id, text=HELP_TEXT, parse_mode=ParseMode.HTML,
-            reply_markup=main_keyboard(),
-        )
-    elif query.data and query.data.startswith("rm:"):
-        if not is_admin(chat_id):
-            await context.bot.send_message(chat_id=chat_id, text="Só o administrador pode remover fontes.")
+
+    # Compatibilidade com botões de mensagens antigas.
+    legacy = {"resumo": "news:resumo", "list": "fontes", "ajuda": "ajuda"}
+    if data in legacy:
+        data = legacy[data]
+    elif data.startswith("rm:"):
+        data = f"fontes:rm:{data[3:]}"
+
+    await query.answer()
+
+    try:
+        if data == "noop":
             return
-        removed = await db.remove_feed(chat_id, int(query.data[3:]))
-        await context.bot.send_message(
-            chat_id=chat_id, text="🗑️ Fonte removida." if removed else "Essa fonte já não existia."
+        if data == "menu:home":
+            context.user_data.pop("pending", None)
+            await show_home(context, chat_id, query)
+        elif data == "news:latest":
+            await show_news(context, chat_id, "latest", query, refresh=True)
+        elif data == "news:resumo":
+            await show_news(context, chat_id, "resumo", query, refresh=True)
+        elif data == "news:refresh":
+            kind = context.user_data.get("news_kind", "latest")
+            await show_news(context, chat_id, kind, query, refresh=True)
+        elif data.startswith("news:page:"):
+            kind = context.user_data.get("news_kind", "latest")
+            await show_news(context, chat_id, kind, query, page=int(data.rsplit(":", 1)[1]))
+        elif data == "fontes":
+            await show_fontes(context, chat_id, query)
+        elif data == "fontes:add":
+            if not is_admin(chat_id):
+                await show(context, chat_id, "Só o administrador pode alterar as fontes.", ui.fontes_keyboard(await db.list_feeds(chat_id)), query)
+            else:
+                await _ask_pending(context, chat_id, "add_feed", "Envie o link do feed RSS que você quer adicionar.", query)
+        elif data == "fontes:status":
+            await _refresh_feed_status(context, chat_id, query)
+        elif data == "fontes:rm":
+            feeds = await db.list_feeds(chat_id)
+            await show(context, chat_id, "<b>Remover fonte</b>\n\nQual fonte você quer remover?", ui.fontes_remove_keyboard(feeds), query)
+        elif data.startswith("fontes:rmok:"):
+            if not is_admin(chat_id):
+                await show(context, chat_id, "Só o administrador pode remover fontes.", None, query)
+                return
+            removed = await db.remove_feed(chat_id, int(data.rsplit(":", 1)[1]))
+            feeds = await db.list_feeds(chat_id)
+            aviso = "Fonte removida." if removed else "Essa fonte já não existia."
+            await show(context, chat_id, f"{aviso}\n\n{ui.fontes_text(feeds)}", ui.fontes_keyboard(feeds), query)
+        elif data.startswith("fontes:rm:"):
+            feed = await db.get_feed(chat_id, int(data.rsplit(":", 1)[1]))
+            if feed is None:
+                await show_fontes(context, chat_id, query)
+            else:
+                await show(
+                    context, chat_id,
+                    f"Remover <b>{html.escape(feed['title'] or feed['url'])}</b>?\n"
+                    "As notícias dela param de aparecer no resumo.",
+                    ui.confirm_keyboard(f"fontes:rmok:{feed['id']}", "fontes"),
+                    query,
+                )
+        elif data == "filtros":
+            await show_filtros(context, chat_id, query)
+        elif data == "filtros:add":
+            await _ask_pending(context, chat_id, "add_filter", "Envie a palavra-chave que você quer priorizar (ex.: futebol).", query)
+        elif data == "filtros:toggle":
+            settings = await db.get_settings(chat_id)
+            await db.save_settings(
+                chat_id, settings["schedule_time"], settings["filters"],
+                filters_enabled=not settings["filters_enabled"],
+            )
+            await show_filtros(context, chat_id, query)
+        elif data == "filtros:clear":
+            await show(
+                context, chat_id,
+                "Remover <b>todas</b> as palavras-chave?",
+                ui.confirm_keyboard("filtros:clearok", "filtros"),
+                query,
+            )
+        elif data == "filtros:clearok":
+            settings = await db.get_settings(chat_id)
+            await db.save_settings(chat_id, settings["schedule_time"], [])
+            await show_filtros(context, chat_id, query)
+        elif data.startswith("filtros:rm:"):
+            settings = await db.get_settings(chat_id)
+            idx = int(data.rsplit(":", 1)[1])
+            if 0 <= idx < len(settings["filters"]):
+                settings["filters"].pop(idx)
+                await db.save_settings(chat_id, settings["schedule_time"], settings["filters"])
+            await show_filtros(context, chat_id, query)
+        elif data == "agenda":
+            await show_agenda(context, chat_id, query)
+        elif data == "agenda:toggle":
+            if not is_admin(chat_id):
+                await show(context, chat_id, "Só o administrador pode agendar.", None, query)
+                return
+            settings = await db.get_settings(chat_id)
+            enabled = not settings["schedule_enabled"]
+            await db.save_settings(
+                chat_id, settings["schedule_time"], settings["filters"],
+                schedule_enabled=enabled,
+            )
+            at = parse_hhmm(settings["schedule_time"] or "")
+            if enabled and at:
+                schedule_job(context.application, chat_id, at)
+            else:
+                unschedule_job(context.application, chat_id)
+            await show_agenda(context, chat_id, query)
+        elif data.startswith("agenda:set:"):
+            if not is_admin(chat_id):
+                await show(context, chat_id, "Só o administrador pode agendar.", None, query)
+                return
+            at = parse_hhmm(data.rsplit(":", 2)[-2] + ":" + data.rsplit(":", 1)[-1])
+            if at:
+                await _set_schedule(context, chat_id, at)
+            await show_agenda(context, chat_id, query)
+        elif data == "agenda:custom":
+            if not is_admin(chat_id):
+                await show(context, chat_id, "Só o administrador pode agendar.", None, query)
+            else:
+                await _ask_pending(context, chat_id, "set_schedule", "Envie o horário no formato HH:MM (ex.: 08:00).", query)
+        elif data == "config":
+            await show_config(context, chat_id, query)
+        elif data == "ajuda":
+            await show(context, chat_id, HELP_TEXT, ui.ajuda_keyboard(), query)
+        elif data == "pending:cancel":
+            context.user_data.pop("pending", None)
+            await show_home(context, chat_id, query)
+    except Exception:
+        log.exception("falha no callback %s", data)
+        await show(
+            context, chat_id,
+            "Deu erro aqui. Tente de novo em instantes.",
+            ui.home_keyboard(), query,
         )
-        if removed:
-            await send_list(context.bot, chat_id)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -420,11 +787,12 @@ async def post_init(app: Application) -> None:
     await db.init_db()
     await app.bot.set_my_commands(
         [
-            BotCommand("resumo", "Compilado de notícias novas agora"),
+            BotCommand("menu", "Central de notícias"),
+            BotCommand("resumo", "Notícias novas agora"),
             BotCommand("add", "Adicionar fonte RSS"),
-            BotCommand("list", "Listar fontes"),
+            BotCommand("list", "Gerenciar fontes"),
             BotCommand("remove", "Remover fonte pelo id"),
-            BotCommand("agendar", "Resumo diário automático HH:MM"),
+            BotCommand("agendar", "Resumo diário automático"),
             BotCommand("filtro", "Filtrar por palavra-chave"),
             BotCommand("ajuda", "Ajuda"),
         ]
@@ -442,7 +810,9 @@ def create_application() -> Application:
     """Monta a Application com todos os handlers (sem iniciar polling)."""
     app = build_application()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler(["ajuda", "help"], cmd_ajuda))
+    app.add_handler(CommandHandler("cancelar", cmd_cancelar))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("remove", cmd_remove))
@@ -450,6 +820,7 @@ def create_application() -> Application:
     app.add_handler(CommandHandler("agendar", cmd_agendar))
     app.add_handler(CommandHandler("filtro", cmd_filtro))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     return app
 
