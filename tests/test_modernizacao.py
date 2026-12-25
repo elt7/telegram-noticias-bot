@@ -281,3 +281,37 @@ class TestBancoEFluxos(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAdmin(unittest.TestCase):
+    def test_parse_tolerante(self):
+        self.assertEqual(main._parse_admin("123456789"), ({123456789}, set()))
+        self.assertEqual(main._parse_admin("Id: 123456789"), ({123456789}, set()))
+        self.assertEqual(main._parse_admin(" 123456789, 987654321 "), ({123456789, 987654321}, set()))
+        self.assertEqual(main._parse_admin("@DiegoRicarte"), (set(), {"diegoricarte"}))
+        self.assertEqual(main._parse_admin(""), (set(), set()))
+
+    def test_is_admin_chat_user_username(self):
+        with patch.object(main, "ADMIN_IDS", {111222333}), patch.object(main, "ADMIN_USERNAMES", set()):
+            self.assertTrue(main.is_admin(111222333))
+            self.assertTrue(main.is_admin(-100999, user_id=111222333))  # grupo
+            self.assertFalse(main.is_admin(555666777, user_id=555666777))
+        with patch.object(main, "ADMIN_IDS", set()), patch.object(main, "ADMIN_USERNAMES", {"diegoricarte"}):
+            self.assertTrue(main.is_admin(555666777, username="DiegoRicarte"))
+            self.assertTrue(main.is_admin(555666777, username="@diegoricarte"))
+            self.assertFalse(main.is_admin(555666777, username="outro"))
+        with patch.object(main, "ADMIN_IDS", set()), patch.object(main, "ADMIN_USERNAMES", set()):
+            self.assertTrue(main.is_admin(555666777))  # sem config: aberto
+
+    def test_resumo_nao_bloqueia_admin_e_limpa_pending(self):
+        ctx = fake_context()
+        ctx.user_data["pending"] = "set_schedule"
+        upd = MagicMock()
+        upd.effective_chat.id = CHAT
+        upd.message.reply_text = AsyncMock()
+        with patch.object(main, "ADMIN_IDS", {111222333}), \
+             patch.object(main, "show_news", new=AsyncMock()) as show_news:
+            asyncio.run(main.cmd_resumo(upd, ctx))
+        show_news.assert_awaited_once()
+        self.assertNotIn("pending", ctx.user_data)
+        upd.message.reply_text.assert_not_awaited()

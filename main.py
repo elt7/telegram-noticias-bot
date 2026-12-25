@@ -57,7 +57,29 @@ logging.getLogger("telegram").setLevel(logging.WARNING)
 log = logging.getLogger("noticias-bot")
 
 TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "America/Porto_Velho"))
-ADMIN_CHAT_ID = os.getenv("CHAT_ID_ADMIN", "").strip()
+# Admin: aceita CHAT_ID_ADMIN (e aliases) em formatos tolerantes — ID puro,
+# "Id: 123456", vários IDs separados por vírgula/espaço, ou @username.
+# Comparação exata de string bloqueava o próprio dono quando o valor colado
+# no painel vinha com rótulo, espaço, aspas ou como @usuário.
+ADMIN_CHAT_ID = (
+    os.getenv("CHAT_ID_ADMIN")
+    or os.getenv("ADMIN_CHAT_ID")
+    or os.getenv("TELEGRAM_ADMIN_ID")
+    or ""
+).strip().strip("\"'")
+
+
+def _parse_admin(raw: str) -> tuple[set[int], set[str]]:
+    ids = {int(n) for n in re.findall(r"-?\d{5,}", raw)}
+    usernames = {
+        t.lstrip("@").lower()
+        for t in re.split(r"[\s,;]+", raw)
+        if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,}", t or "")
+    }
+    return ids, usernames
+
+
+ADMIN_IDS, ADMIN_USERNAMES = _parse_admin(ADMIN_CHAT_ID)
 MAX_ARTICLES = int(os.getenv("MAX_ARTICLES", "8"))
 TELEGRAM_LIMIT = 4096
 
@@ -135,8 +157,33 @@ async def ensure_chat(chat_id: int) -> None:
             await db.add_feed(chat_id, url, title)
 
 
-def is_admin(chat_id: int) -> bool:
-    return not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID
+def is_admin(chat_id: int, user_id: int | None = None, username: str | None = None) -> bool:
+    """Sem admin configurado, libera (comportamento antigo).
+
+    Com admin configurado, aceita o ID do chat OU o ID do usuário (no
+    privado são iguais; em grupo diferem) OU o @username configurado.
+    """
+    if not ADMIN_IDS and not ADMIN_USERNAMES:
+        return True
+    if chat_id in ADMIN_IDS or (user_id is not None and user_id in ADMIN_IDS):
+        return True
+    return bool(username) and username.lstrip("@").lower() in ADMIN_USERNAMES
+
+
+def _is_admin_update(update: Update) -> bool:
+    user = update.effective_user
+    return is_admin(
+        update.effective_chat.id,
+        user.id if user else None,
+        user.username if user else None,
+    )
+
+
+def _admin_denied(action: str, chat_id: int) -> str:
+    return (
+        f"Só o administrador pode {action}.\n"
+        f"Seu ID neste chat é {chat_id} — confira o CHAT_ID_ADMIN no Render."
+    )
 
 
 # Proteção contra toque/comando duplicado enquanto uma busca está rodando.
@@ -398,6 +445,15 @@ async def cmd_ajuda(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show(context, update.effective_chat.id, HELP_TEXT, ui.ajuda_keyboard())
 
 
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await update.message.reply_text(
+        f"Chat ID: {update.effective_chat.id}\n"
+        f"Seu ID: {user.id if user else '-'}\n"
+        f"Administrador: {'sim' if _is_admin_update(update) else 'não'}"
+    )
+
+
 async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("pending", None)
     await show_home(context, update.effective_chat.id)
@@ -438,8 +494,8 @@ async def _add_feed_from_url(context, chat_id: int, url: str, query=None) -> Non
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    if not is_admin(chat_id):
-        await update.message.reply_text("Só o administrador pode alterar as fontes.")
+    if not _is_admin_update(update):
+        await update.message.reply_text(_admin_denied("alterar as fontes", chat_id))
         return
     if not context.args:
         await _ask_pending(
@@ -469,8 +525,8 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    if not is_admin(chat_id):
-        await update.message.reply_text("Só o administrador pode alterar as fontes.")
+    if not _is_admin_update(update):
+        await update.message.reply_text(_admin_denied("alterar as fontes", chat_id))
         return
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("Uso: /remove <id> (veja as fontes em /list)")
@@ -480,6 +536,8 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def cmd_resumo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # /resumo nunca é restrito ao admin.
+    context.user_data.pop("pending", None)
     chat_id = update.effective_chat.id
     try:
         await show_news(context, chat_id, "resumo", refresh=True)
@@ -526,9 +584,10 @@ async def _set_schedule(context, chat_id: int, at: time) -> None:
 
 
 async def cmd_agendar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("pending", None)
     chat_id = update.effective_chat.id
-    if not is_admin(chat_id):
-        await update.message.reply_text("Só o administrador pode agendar.")
+    if not _is_admin_update(update):
+        await update.message.reply_text(_admin_denied("agendar", chat_id))
         return
     if not context.args:
         await show_agenda(context, chat_id)
@@ -589,8 +648,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text.strip()
 
     if pending == "add_feed":
-        if not is_admin(chat_id):
-            await update.message.reply_text("Só o administrador pode alterar as fontes.")
+        if not _is_admin_update(update):
+            await update.message.reply_text(_admin_denied("alterar as fontes", chat_id))
             return
         await _add_feed_from_url(context, chat_id, text)
     elif pending == "add_filter":
@@ -603,8 +662,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         await show_filtros(context, chat_id)
     elif pending == "set_schedule":
-        if not is_admin(chat_id):
-            await update.message.reply_text("Só o administrador pode agendar.")
+        if not _is_admin_update(update):
+            await update.message.reply_text(_admin_denied("agendar", chat_id))
             return
         at = parse_hhmm(text)
         if at is None:
@@ -674,8 +733,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         elif data == "fontes":
             await show_fontes(context, chat_id, query)
         elif data == "fontes:add":
-            if not is_admin(chat_id):
-                await show(context, chat_id, "Só o administrador pode alterar as fontes.", ui.fontes_keyboard(await db.list_feeds(chat_id)), query)
+            if not is_admin(chat_id, getattr(getattr(query, 'from_user', None), 'id', None), getattr(getattr(query, 'from_user', None), 'username', None)):
+                await show(context, chat_id, _admin_denied("alterar as fontes", chat_id), ui.fontes_keyboard(await db.list_feeds(chat_id)), query)
             else:
                 await _ask_pending(context, chat_id, "add_feed", "Envie o link do feed RSS que você quer adicionar.", query)
         elif data == "fontes:status":
@@ -684,8 +743,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             feeds = await db.list_feeds(chat_id)
             await show(context, chat_id, "<b>Remover fonte</b>\n\nQual fonte você quer remover?", ui.fontes_remove_keyboard(feeds), query)
         elif data.startswith("fontes:rmok:"):
-            if not is_admin(chat_id):
-                await show(context, chat_id, "Só o administrador pode remover fontes.", None, query)
+            if not is_admin(chat_id, getattr(getattr(query, 'from_user', None), 'id', None), getattr(getattr(query, 'from_user', None), 'username', None)):
+                await show(context, chat_id, _admin_denied("remover fontes", chat_id), None, query)
                 return
             removed = await db.remove_feed(chat_id, int(data.rsplit(":", 1)[1]))
             feeds = await db.list_feeds(chat_id)
@@ -735,8 +794,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         elif data == "agenda":
             await show_agenda(context, chat_id, query)
         elif data == "agenda:toggle":
-            if not is_admin(chat_id):
-                await show(context, chat_id, "Só o administrador pode agendar.", None, query)
+            if not is_admin(chat_id, getattr(getattr(query, 'from_user', None), 'id', None), getattr(getattr(query, 'from_user', None), 'username', None)):
+                await show(context, chat_id, _admin_denied("agendar", chat_id), None, query)
                 return
             settings = await db.get_settings(chat_id)
             enabled = not settings["schedule_enabled"]
@@ -751,16 +810,16 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 unschedule_job(context.application, chat_id)
             await show_agenda(context, chat_id, query)
         elif data.startswith("agenda:set:"):
-            if not is_admin(chat_id):
-                await show(context, chat_id, "Só o administrador pode agendar.", None, query)
+            if not is_admin(chat_id, getattr(getattr(query, 'from_user', None), 'id', None), getattr(getattr(query, 'from_user', None), 'username', None)):
+                await show(context, chat_id, _admin_denied("agendar", chat_id), None, query)
                 return
             at = parse_hhmm(data.rsplit(":", 2)[-2] + ":" + data.rsplit(":", 1)[-1])
             if at:
                 await _set_schedule(context, chat_id, at)
             await show_agenda(context, chat_id, query)
         elif data == "agenda:custom":
-            if not is_admin(chat_id):
-                await show(context, chat_id, "Só o administrador pode agendar.", None, query)
+            if not is_admin(chat_id, getattr(getattr(query, 'from_user', None), 'id', None), getattr(getattr(query, 'from_user', None), 'username', None)):
+                await show(context, chat_id, _admin_denied("agendar", chat_id), None, query)
             else:
                 await _ask_pending(context, chat_id, "set_schedule", "Envie o horário no formato HH:MM (ex.: 08:00).", query)
         elif data == "config":
@@ -802,6 +861,11 @@ async def post_init(app: Application) -> None:
         if at:
             schedule_job(app, row["chat_id"], at)
             log.info("agendamento restaurado chat=%s %s", row["chat_id"], row["schedule_time"])
+    log.info(
+        "restrição de admin: %s (%d id(s), %d username(s))",
+        "ativa" if (ADMIN_IDS or ADMIN_USERNAMES) else "desativada",
+        len(ADMIN_IDS), len(ADMIN_USERNAMES),
+    )
     me = await app.bot.get_me()
     log.info("bot pronto: @%s", me.username)
 
@@ -813,6 +877,7 @@ def create_application() -> Application:
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler(["ajuda", "help"], cmd_ajuda))
     app.add_handler(CommandHandler("cancelar", cmd_cancelar))
+    app.add_handler(CommandHandler(["id", "meuid"], cmd_id))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("remove", cmd_remove))
