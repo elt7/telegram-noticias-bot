@@ -75,8 +75,10 @@ def _health():
         "bot_disabled": _bot_disabled,
         "uptime_seconds": round(time.time() - _STARTED_AT, 1),
     }
-    # 503 se a thread morreu de vez: Render/UptimeRobot percebem e alertam.
-    return jsonify(body), 200 if body["status"] == "ok" else 503
+    # Sempre 200: o Render usa "/" como health-check para marcar Live;
+    # 503 aqui derruba o deploy mesmo com o processo web de pé.
+    # O estado real do bot vai no JSON (status/bot_thread_alive).
+    return jsonify(body), 200
 
 
 @app.get("/")
