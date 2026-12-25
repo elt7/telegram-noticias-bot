@@ -1,0 +1,28 @@
+# Blueprint do Render — bot de notícias como Web Service free.
+# O health-check em "/" + ping do UptimeRobot (5 min) evita a hibernação
+# do plano free (~15 min sem tráfego). Disco é efêmero: bot.db (SQLite)
+# zera em restart/deploy — fontes/agendamento voltam ao padrão.
+services:
+  - type: web
+    name: telegram-noticias-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -c gunicorn.conf.py app:app
+    healthCheckPath: /
+    envVars:
+      # Token do BotFather: preencher NO PAINEL do Render (sync: false =
+      # nunca vai para o git nem para este arquivo).
+      - key: TELEGRAM_TOKEN
+        sync: false
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      - key: TIMEZONE
+        value: America/Porto_Velho
+      - key: AI_PROVIDER
+        value: none
+      - key: MAX_ARTICLES
+        value: "8"
+      # Opcional: restringe /add /remove /agendar a um chat.
+      - key: CHAT_ID_ADMIN
+        sync: false
