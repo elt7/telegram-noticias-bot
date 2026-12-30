@@ -14,6 +14,7 @@ import html
 import logging
 import os
 import re
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -110,6 +111,9 @@ async def summarize(article: Article, tz: ZoneInfo | None = None) -> str:
     lines += [html.escape(b) for b in bullets]
     when = _when(article, tz)
     meta = html.escape(article.source) + (f" · {when}" if when else "")
+    if article.fallback_at is not None:
+        minutes = int((time.monotonic() - article.fallback_at) // 60)
+        meta += f" · ⚠️ Fonte indisponível — cache de {minutes} min ao gerar a lista"
     lines.append(
         f'<i>{meta}</i> — <a href="{html.escape(article.link, quote=True)}">Ler matéria</a>'
     )

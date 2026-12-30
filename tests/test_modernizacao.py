@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import database as db  # noqa: E402
 import main  # noqa: E402
 import ui  # noqa: E402
+import rss_fetcher as rss  # noqa: E402
 from rss_fetcher import Article, dedupe_articles  # noqa: E402
 from summarizer import summarize  # noqa: E402
 
@@ -220,6 +221,47 @@ class TestBancoEFluxos(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s["schedule_time"], "18:00")
         self.assertTrue(s["schedule_enabled"])
         ctx.application.job_queue.run_daily.assert_called()
+
+    async def test_cache_fresco_sem_aviso_ou_requisicao(self):
+        url = "https://exemplo.com/feed"
+        with patch.dict(rss._CACHE, {url: (rss.time.monotonic(), "Portal", [article(1)])}), \
+                patch.object(rss.httpx, "AsyncClient") as client:
+            items, warnings = await rss.fetch_many([{"url": url}])
+            client.assert_not_called()
+        self.assertFalse(warnings)
+        self.assertNotIn("cache", await summarize(items[0]))
+
+    async def test_fallback_fonte_idade_e_validade_sem_renovacao(self):
+        url = "https://exemplo.com/feed"
+        original = article(1, source="Portal & Cia")
+        cached = (100.0, "Portal", [original])
+        feeds = [{"url": url, "title": "Portal"}]
+        with patch.dict(rss._CACHE, {url: cached}), patch.object(rss, "time") as clock, \
+                patch.object(rss, "fetch_feed", side_effect=TimeoutError):
+            clock.monotonic.return_value = 100 + rss.FALLBACK_MAX_AGE - 1
+            items, warnings = await rss.fetch_many(feeds)
+            self.assertFalse(warnings)
+            self.assertIsNone(original.fallback_at)
+            self.assertEqual(items[0].fallback_at, 100)
+            with patch.object(main, "_collect", return_value=(items, [], {})), \
+                    patch.object(main, "time_module", clock), patch("summarizer.time", clock):
+                header, blocks, _, _, expires = await main.build_news(CHAT, False)
+                self.assertIn("gerado em", header)
+                self.assertNotIn("atualizado em", header)
+                self.assertIn("Portal &amp; Cia", blocks[0])
+                self.assertIn("cache de 59 min", blocks[0])
+                self.assertEqual(expires, 100 + rss.FALLBACK_MAX_AGE)
+            clock.monotonic.return_value = expires
+            self.assertEqual(await rss.fetch_many(feeds), ([], ["Portal"]))
+            self.assertNotIn(url, rss._CACHE)
+
+    async def test_paginacao_nao_reexibe_fallback_expirado(self):
+        ctx = fake_context()
+        ctx.user_data.update(news_blocks=["velha"] * 6, news_expires=0, news_kind="latest")
+        with patch.object(main, "show") as show:
+            await main.show_news(ctx, CHAT, "latest", page=1)
+            self.assertIn("expirou", show.await_args.args[2])
+            self.assertNotIn("news_blocks", ctx.user_data)
 
     async def test_noticias_paginadas_e_resumo_sem_repetir(self):
         ctx = fake_context()

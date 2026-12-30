@@ -43,7 +43,7 @@ from telegram.request import HTTPXRequest
 
 import database as db
 import ui
-from rss_fetcher import Article, dedupe_articles, fetch_feed, fetch_many
+from rss_fetcher import FALLBACK_MAX_AGE, Article, dedupe_articles, fetch_feed, fetch_many
 from summarizer import summarize
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -274,19 +274,20 @@ async def _collect(chat_id: int) -> tuple[list[Article], list[str], dict]:
 
 async def build_news(
     chat_id: int, only_fresh: bool
-) -> tuple[str, list[str], str, list[str]]:
-    """Retorna (cabeçalho, blocos formatados, rodapé, urls para marcar enviadas).
+) -> tuple[str, list[str], str, list[str], float]:
+    """Retorna (cabeçalho, blocos formatados, rodapé, urls para marcar enviadas, validade da página).
 
     only_fresh=True é o Resumo (só o que ainda não foi enviado);
     False é Últimas notícias (não marca nada como enviado).
     """
     articles, warnings, _ = await _collect(chat_id)
+    expires = float("inf")
     now = datetime.now(TIMEZONE).strftime("%d/%m às %H:%M")
     titulo = "Resumo de notícias" if only_fresh else "Últimas notícias"
     header = f"<b>{titulo}</b> · atualizado em {now}"
 
     if not articles:
-        return header, [], "Não consegui ler nenhuma fonte agora. Tente de novo em alguns minutos.", []
+        return header, [], "Não consegui ler nenhuma fonte agora. Tente de novo em alguns minutos.", [], expires
 
     urls_to_mark: list[str] = []
     if only_fresh:
@@ -297,20 +298,26 @@ async def build_news(
         # foi publicado depois deste, sem repetir o restante da lista.
         urls_to_mark = [a.link for a in fresh_all]
         if not selected:
-            return header, [], "Nenhuma notícia nova desde o último resumo.", []
+            return header, [], "Nenhuma notícia nova desde o último resumo.", [], expires
     else:
         selected = articles[:MAX_ARTICLES]
 
+    fallback_times = [a.fallback_at for a in selected if a.fallback_at is not None]
+    if fallback_times:
+        header = f"<b>{titulo}</b> · gerado em {now}"
+        expires = min(fallback_times) + FALLBACK_MAX_AGE
     blocks = list(await asyncio.gather(*(summarize(a, TIMEZONE) for a in selected)))
+    if time_module.monotonic() >= expires:
+        return header, [], "A lista expirou. Atualize as notícias.", [], expires
     footer = ""
     if warnings:
         footer = f"<i>Sem resposta agora: {html.escape(', '.join(warnings[:4]))}</i>"
-    return header, blocks, footer, urls_to_mark
+    return header, blocks, footer, urls_to_mark, expires
 
 
 async def build_resumo(chat_id: int) -> tuple[list[str], list[str]]:
     """Compatibilidade: mensagens prontas do resumo (usado no agendado)."""
-    header, blocks, footer, urls = await build_news(chat_id, only_fresh=True)
+    header, blocks, footer, urls, _ = await build_news(chat_id, only_fresh=True)
     if not blocks:
         return [footer or "Nenhuma notícia nova desde o último resumo."], []
     return chunk_messages(header, blocks, footer), urls
@@ -342,11 +349,12 @@ async def show_news(
         try:
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
             await show(context, chat_id, "Buscando as notícias…", None, query)
-            header, blocks, footer, urls = await build_news(
+            header, blocks, footer, urls, expires = await build_news(
                 chat_id, only_fresh=(kind == "resumo")
             )
         finally:
             _release(chat_id)
+        context.user_data["news_expires"] = expires
         context.user_data["news_kind"] = kind
         context.user_data["news_header"] = header
         context.user_data["news_blocks"] = blocks
@@ -355,6 +363,10 @@ async def show_news(
             await db.mark_sent(chat_id, urls)
         page = 0
 
+    if time_module.monotonic() >= context.user_data.get("news_expires", 0):
+        context.user_data.pop("news_blocks", None)
+        await show(context, chat_id, "A lista expirou. Atualize as notícias.", ui.news_keyboard(0, 1), query)
+        return
     blocks: list[str] = context.user_data.get("news_blocks", [])
     header = context.user_data.get("news_header", "<b>Notícias</b>")
     footer = context.user_data.get("news_footer", "")

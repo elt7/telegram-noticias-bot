@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 import feedparser
@@ -32,6 +32,7 @@ class Article:
     description: str
     source: str
     published: datetime | None = None
+    fallback_at: float | None = None  # instante monotônico da última leitura boa
 
 
 def clean_text(raw: str, limit: int = 1200) -> str:
@@ -50,10 +51,10 @@ def _parse_date(entry) -> datetime | None:
     return None
 
 
-# Cache em memória: última leitura boa de cada feed (10 min fresco; em falha,
-# usa a cópia velha em vez de deixar o resumo vazio/lento).
+# Os dois prazos contam da última leitura boa. Falhas nunca renovam a validade.
 _CACHE: dict[str, tuple[float, str, list[Article]]] = {}
 CACHE_TTL = 600.0
+FALLBACK_MAX_AGE = 3600.0
 
 
 async def fetch_feed(
@@ -115,10 +116,11 @@ async def fetch_many(
     for feed, result in zip(feeds, results):
         if isinstance(result, Exception):
             cached = _CACHE.get(feed["url"])
-            if cached:
+            if cached and time.monotonic() - cached[0] < FALLBACK_MAX_AGE:
                 log.warning("feed falhou, usando cache: %s (%s)", feed["url"], type(result).__name__)
-                articles.extend(cached[2][:per_feed])
+                articles.extend(replace(a, fallback_at=cached[0]) for a in cached[2][:per_feed])
             else:
+                _CACHE.pop(feed["url"], None)
                 log.warning("feed falhou: %s (%s)", feed["url"], type(result).__name__)
                 warnings.append(feed.get("title") or feed["url"])
             continue
